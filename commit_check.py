@@ -60,15 +60,14 @@ def clean(text):
     return " ".join(t.split())
 
 
-_MARK = {"①": "<1>", "②": "<2>", "③": "<3>", "④": "<4>", "⑤": "<5>",
-         "⑥": "<6>", "⑦": "<7>", "⑧": "<8>", "⑨": "<9>", "⑩": "<10>",
-         "²": "<2>", "³": "<3>", "㎡": "<m2>", "㎏": "<kg>"}
+_MARK_RE = re.compile(
+    "[\u2460-\u24ff\u3251-\u325f\u32b1-\u32bf\u2070-\u209f"
+    "\u00b9\u00b2\u00b3\u33a1\u338f]")
 
 
 def normalize(text):
     """归一化用于去重/计长: NFKC + 去零宽/控制字符 + 空白折叠 + casefold."""
-    for k, v in _MARK.items():
-        text = text.replace(k, v)
+    text = _MARK_RE.sub(lambda m: f"<{ord(m.group()):x}>", text)
     t = unicodedata.normalize("NFKC", text)
     t = "".join(c for c in t
                 if unicodedata.category(c) not in ("Cf", "Cc") or c in " \t\n")
@@ -316,11 +315,11 @@ def cmd_check(d, argv):
                 overdue.append((c, age))
         # 对账: 审计登记过但 state 里消失的承诺 (删 state/删条目)
         missing = []
+        resolved = set()
         ap = os.path.join(d, "audit.jsonl")
         if os.path.exists(ap):
             state_ids = {c["id"] for c in data["commitments"]}
             seen = set()
-            resolved = set()
             with open(ap, encoding="utf-8") as f:
                 for line in f:
                     try:
