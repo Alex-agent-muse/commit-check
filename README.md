@@ -36,7 +36,7 @@ commit-check audit --limit 20        # 列审计记录
 - 坏数据（坏 JSON、缺字段、坏时间）友好报错 exit 3，不打印 traceback。
 - 打印内容用 repr 转义，换行不能伪造输出行。
 - 退出码：0 正常/PASS；1 check FAIL（有超时未闭环）；
-  2 用法错误；3 输入/环境/坏数据错误。
+  2 用法错误（命令/参数个数不对）；3 输入/环境/坏数据错误（含未知参数、阈值非有限数）。
 
 ## 诚实边界
 
@@ -50,3 +50,7 @@ commit-check audit --limit 20        # 列审计记录
 测试（无 pytest 也可直接跑）：`python3 tests/test_commit_check.py`
 
 MIT License.
+
+## 安装
+
+`ln -s "$PWD/commit_check.py" <bin>/commit-check`，或直接 `python3 commit_check.py ...`。

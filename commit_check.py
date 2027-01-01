@@ -10,6 +10,7 @@
 """
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -50,6 +51,13 @@ def parse_iso(s):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt
+
+
+def clean(text):
+    """存盘原文: 去零宽/控制字符 + 空白折叠, 不做 NFKC (① 不变 1)."""
+    t = "".join(c for c in text
+                if unicodedata.category(c) not in ("Cf", "Cc") or c in " \t\n")
+    return " ".join(t.split())
 
 
 def normalize(text):
@@ -103,7 +111,12 @@ def load_state(d):
             raise ToolError(f"坏数据: {p} 第 {i} 条缺字段")
         if c["status"] not in ("open", "done"):
             raise ToolError(f"坏数据: {p} 第 {i} 条 status={c['status']!r}")
+        if not isinstance(c["content"], str) or not isinstance(c["id"], str):
+            raise ToolError(f"坏数据: {p} 第 {i} 条 content/id 不是字符串")
         parse_iso(c["created_at"])  # 校验时间可解析
+    ids = [c["id"] for c in data["commitments"]]
+    if len(ids) != len(set(ids)):
+        raise ToolError(f"坏数据: {p} id 重复")
     return data
 
 
@@ -118,7 +131,7 @@ def save_state(d, data):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, p)
-    except OSError as e:
+    except (OSError, UnicodeEncodeError) as e:
         try:
             os.unlink(tmp)
         except OSError:
@@ -148,20 +161,20 @@ def new_id(existing):
 
 
 def cmd_commit(d, content):
-    content = normalize(content)
-    if meaningful_count(content) < MIN_MEANINGFUL:
+    content = clean(content)
+    if meaningful_count(normalize(content)) < MIN_MEANINGFUL:
         raise ToolError(
             f"内容太短: 至少 {MIN_MEANINGFUL} 个字母数字/汉字, 拒绝登记")
     if len(content) > MAX_CONTENT:
         raise ToolError(f"内容太长: 上限 {MAX_CONTENT} 字符, 拒绝登记")
     with locked(d):
         data = load_state(d)
-        key = content.casefold()
+        key = normalize(content).casefold()
         for c in data["commitments"]:
             if c["status"] == "open" and normalize(c["content"]).casefold() == key:
                 # 去重取舍: 返回已有 id (幂等), 不新建, 不报错;
                 # 调用方拿到可闭环的 id, 审计留 commit_duplicate 痕迹.
-                audit(d, "commit", c["id"], "duplicate")
+                audit(d, "commit", c["id"], "duplicate", content=c["content"])
                 print(f"id={c['id']} status=open duplicate=true "
                       f"content={c['content']!r}")
                 return 0
@@ -171,7 +184,7 @@ def cmd_commit(d, content):
                "done_at": None}
         data["commitments"].append(rec)
         save_state(d, data)
-        audit(d, "commit", cid, "open")
+        audit(d, "commit", cid, "open", content=content)
         print(f"id={cid} status=open content={content!r}")
         return 0
 
@@ -187,10 +200,13 @@ def cmd_done(d, cid):
                     audit(d, "done", cid, "already_done")
                     print(f"id={cid} status=done already_done=true")
                     return 0
+                age = (now_utc() - parse_iso(c["created_at"])).total_seconds()
                 c["status"] = "done"
                 c["done_at"] = iso(now_utc())
                 save_state(d, data)
-                audit(d, "done", cid, "done")
+                audit(d, "done", cid, "done", content=c["content"],
+                      age_seconds=int(age),
+                      overdue=age > DEFAULT_MAX_AGE_HOURS * 3600)
                 print(f"id={cid} status=done content={c['content']!r}")
                 return 0
         audit(d, "done", cid, "not_found")
@@ -251,8 +267,8 @@ def max_age_seconds(argv):
                     f"COMMIT_CHECK_MAX_AGE_HOURS 不是数字: {env!r}")
         else:
             hours = DEFAULT_MAX_AGE_HOURS
-    if hours < 0:
-        raise ToolError("超时阈值不能为负")
+    if not math.isfinite(hours) or hours < 0:
+        raise ToolError("超时阈值须为有限非负数")
     return hours * 3600.0
 
 
@@ -265,21 +281,52 @@ def cmd_check(d, argv):
         open_rows = [c for c in data["commitments"] if c["status"] == "open"]
         for c in open_rows:
             age = (now - parse_iso(c["created_at"])).total_seconds()
+            if age < 0:
+                raise ToolError(
+                    f"坏数据: id={c['id']} created_at 在未来 {c['created_at']}")
             if age > threshold:
                 overdue.append((c, age))
+        # 对账: 审计登记过但 state 里消失的承诺 (删 state/删条目)
+        missing = []
+        ap = os.path.join(d, "audit.jsonl")
+        if os.path.exists(ap):
+            state_ids = {c["id"] for c in data["commitments"]}
+            seen = set()
+            with open(ap, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (rec.get("action") == "commit"
+                            and rec.get("result") == "open"
+                            and rec.get("id") not in state_ids
+                            and rec.get("id") not in seen):
+                        seen.add(rec["id"])
+                        missing.append(rec)
+        for rec in missing:
+            print(f"MISSING id={rec['id']} content={rec.get('content')!r} "
+                  f"registered_at={rec.get('time')}")
+        if missing:
+            print(f"FAIL missing={len(missing)} open={len(open_rows)} "
+                  f"max_age_hours={threshold / 3600:g} dir={d}")
+            audit(d, "check", None, "FAIL",
+                  missing=[r["id"] for r in missing],
+                  open=len(open_rows), max_age_hours=threshold / 3600)
+            return 1
         if overdue:
             for c, age in overdue:
                 print(f"OVERDUE id={c['id']} age={fmt_age(age)} "
                       f"created_at={c['created_at']} "
                       f"content={c['content']!r}")
             print(f"FAIL overdue={len(overdue)} open={len(open_rows)} "
-                  f"max_age_hours={threshold / 3600:g}")
+                  f"max_age_hours={threshold / 3600:g} dir={d}")
             audit(d, "check", None, "FAIL",
                   overdue=[c["id"] for c, _ in overdue],
                   open=len(open_rows), max_age_hours=threshold / 3600)
             return 1
         print(f"PASS open={len(open_rows)} overdue=0 "
-              f"max_age_hours={threshold / 3600:g}")
+              f"max_age_hours={threshold / 3600:g} dir={d}")
         audit(d, "check", None, "PASS", open=len(open_rows),
               max_age_hours=threshold / 3600)
         return 0
@@ -318,7 +365,7 @@ def cmd_audit(d, argv):
                 lines.append(line)
     except OSError as e:
         raise ToolError(f"无法读取审计 {p}: {e}")
-    shown = lines[-limit:] if limit else lines
+    shown = lines if limit is None else (lines[-limit:] if limit else [])
     for line in shown:
         print(line)
     print(f"total={len(lines)} shown={len(shown)}")

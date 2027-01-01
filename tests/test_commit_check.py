@@ -161,6 +161,45 @@ def main():
               all(c == 0 for c in codes) and "open=10" in out,
               f"{codes} {out}")
 
+
+    # Claude4Call 复审回归: nan/inf 阈值、审计 content、删 state 对账、
+    # --limit 0、原文存盘、全角去重、未来 created_at
+    with tempfile.TemporaryDirectory() as td:
+        log = os.path.join(td, "log")
+        env = dict(os.environ, COMMIT_CHECK_DIR=log)
+        env.pop("COMMIT_CHECK_MAX_AGE_HOURS", None)
+        code, out = run(env, "commit", "虚构示例: 违约金40①万元整")
+        check("原文存盘 ① 不变 1", code == 0 and "40①万元" in out, out)
+        for args in (["check", "--max-age-hours", "nan"],
+                     ["check", "--max-age-hours", "inf"],
+                     ["check", "--max-age-seconds", "1e999"]):
+            code, out = run(env, *args)
+            check(f"阈值 {' '.join(args[1:])} exit 3", code == 3, f"{code} {out}")
+        code, out = run(dict(env, COMMIT_CHECK_MAX_AGE_HOURS="nan"), "check")
+        check("环境变量 nan exit 3", code == 3, f"{code} {out}")
+        with open(os.path.join(log, "audit.jsonl"), encoding="utf-8") as f:
+            first = f.readline()
+        check("审计含 content", "违约金40①万元整" in first, first)
+        code, out = run(env, "audit", "--limit", "0")
+        check("audit --limit 0 shown=0", code == 0 and "shown=0" in out, out)
+        code, out = run(env, "commit", "Fictional Task ABCD")
+        code2, out2 = run(env, "commit", "ｆｉｃｔｉｏｎａｌ  task abcd")
+        check("全角大小写去重", "duplicate=true" in out2, out2)
+        os.remove(os.path.join(log, "state.json"))
+        code, out = run(env, "check")
+        check("删 state 对账 MISSING exit 1",
+              code == 1 and "MISSING" in out, f"{code} {out}")
+    with tempfile.TemporaryDirectory() as td:
+        log = os.path.join(td, "log")
+        env = dict(os.environ, COMMIT_CHECK_DIR=log)
+        run(env, "commit", "虚构未来时间承诺测试")
+        p = os.path.join(log, "state.json")
+        data = json.load(open(p, encoding="utf-8"))
+        data["commitments"][0]["created_at"] = "2099-01-01T00:00:00+00:00"
+        json.dump(data, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+        code, out = run(env, "check")
+        check("未来 created_at 非 0 退出", code != 0, f"{code} {out}")
+
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
