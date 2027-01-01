@@ -54,3 +54,9 @@ MIT License.
 ## 安装
 
 `ln -s "$PWD/commit_check.py" <bin>/commit-check`，或直接 `python3 commit_check.py ...`。
+
+- 对账：审计登记过但 state 里消失的承诺 check 报 `MISSING` exit 1；
+  用 `done <id>` 可解除（审计记 `missing_resolved`）。手改 state 把
+  status 改 done 但无 done 审计记录，报 `UNAUDITED_DONE`。
+  诚实边界：state.json 与 audit.jsonl 同时被删，check 仍 PASS——
+  两份都删无法检出，靠备份/日报审计。

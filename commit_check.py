@@ -60,8 +60,15 @@ def clean(text):
     return " ".join(t.split())
 
 
+_MARK = {"①": "<1>", "②": "<2>", "③": "<3>", "④": "<4>", "⑤": "<5>",
+         "⑥": "<6>", "⑦": "<7>", "⑧": "<8>", "⑨": "<9>", "⑩": "<10>",
+         "²": "<2>", "³": "<3>", "㎡": "<m2>", "㎏": "<kg>"}
+
+
 def normalize(text):
     """归一化用于去重/计长: NFKC + 去零宽/控制字符 + 空白折叠 + casefold."""
+    for k, v in _MARK.items():
+        text = text.replace(k, v)
     t = unicodedata.normalize("NFKC", text)
     t = "".join(c for c in t
                 if unicodedata.category(c) not in ("Cf", "Cc") or c in " \t\n")
@@ -209,6 +216,27 @@ def cmd_done(d, cid):
                       overdue=age > DEFAULT_MAX_AGE_HOURS * 3600)
                 print(f"id={cid} status=done content={c['content']!r}")
                 return 0
+        # MISSING 闭环: 审计登记过但 state 里没了, 允许 done 解除对账
+        ap = os.path.join(d, "audit.jsonl")
+        if os.path.exists(ap):
+            found = None
+            with open(ap, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (isinstance(rec, dict)
+                            and rec.get("action") == "commit"
+                            and rec.get("result") == "open"
+                            and rec.get("id") == cid):
+                        found = rec
+            if found is not None:
+                audit(d, "done", cid, "missing_resolved",
+                      content=found.get("content"))
+                print(f"id={cid} status=done missing_resolved=true "
+                      f"content={found.get('content')!r}")
+                return 0
         audit(d, "done", cid, "not_found")
         raise ToolError(f"找不到承诺 id={cid}")
 
@@ -292,26 +320,47 @@ def cmd_check(d, argv):
         if os.path.exists(ap):
             state_ids = {c["id"] for c in data["commitments"]}
             seen = set()
+            resolved = set()
             with open(ap, encoding="utf-8") as f:
                 for line in f:
                     try:
                         rec = json.loads(line)
                     except json.JSONDecodeError:
-                        continue
+                        raise ToolError(
+                            f"坏数据: 审计行无法解析 {line.strip()[:80]!r}")
+                    if not isinstance(rec, dict):
+                        raise ToolError(f"坏数据: 审计行不是对象 {line.strip()[:80]!r}")
+                    if (rec.get("action") == "done"
+                            and rec.get("result") in ("done", "missing_resolved")):
+                        resolved.add(rec.get("id"))
                     if (rec.get("action") == "commit"
                             and rec.get("result") == "open"
                             and rec.get("id") not in state_ids
                             and rec.get("id") not in seen):
                         seen.add(rec["id"])
                         missing.append(rec)
+        missing = [r for r in missing if r["id"] not in resolved]
+        # 手改 state status=done 但无 done 审计记录
+        fake_done = [c for c in data["commitments"]
+                     if c["status"] == "done" and c["id"] not in resolved]
         for rec in missing:
             print(f"MISSING id={rec['id']} content={rec.get('content')!r} "
                   f"registered_at={rec.get('time')}")
-        if missing:
-            print(f"FAIL missing={len(missing)} open={len(open_rows)} "
+        for c in fake_done:
+            print(f"UNAUDITED_DONE id={c['id']} content={c['content']!r}")
+        if missing or fake_done:
+            for c, age in overdue:
+                print(f"OVERDUE id={c['id']} age={fmt_age(age)} "
+                      f"created_at={c['created_at']} "
+                      f"content={c['content']!r}")
+            print(f"FAIL missing={len(missing)} "
+                  f"unaudited_done={len(fake_done)} "
+                  f"overdue={len(overdue)} open={len(open_rows)} "
                   f"max_age_hours={threshold / 3600:g} dir={d}")
             audit(d, "check", None, "FAIL",
                   missing=[r["id"] for r in missing],
+                  unaudited_done=[c["id"] for c in fake_done],
+                  overdue=[c["id"] for c, _ in overdue],
                   open=len(open_rows), max_age_hours=threshold / 3600)
             return 1
         if overdue:
